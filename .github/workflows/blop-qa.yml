@@ -1,0 +1,237 @@
+# Blop QA — a test manager for every kind of web test in this repo.
+# On each dispatch it auto-detects and runs:
+#   • Blop agentic scenarios (**/*.blop.ts) via the @blopai/cli npm package
+#   • your unit tests (Vitest or Jest)
+#   • your end-to-end tests (Playwright or Cypress)
+# It reports an aggregated pass/fail back to Blop and fails the job if any
+# detected suite fails. Built for web UI frameworks (React, Vue, Svelte,
+# Angular, plain HTML, ...). To get started:
+#   1. Keep your existing tests where they are — Blop detects them — and/or add
+#      Blop scenarios under tests/ (run `npx blop init` locally to scaffold one).
+#   2. Set the BLOP_AGENT_* repository secrets (provider/model/api key) so the
+#      Blop scenarios step can reach your model.
+# Run context (project id, ingest URL, ingest secret, base URL) is written as
+# BLOP_* repository secrets by Blop when you connect the repo — so manual and
+# scheduled runs need no inputs. Leave run_id blank; the job generates one.
+name: Blop QA
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Blop run id — leave blank, Blop fills it in'
+        required: false
+        type: string
+
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    env:
+      CI: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Install Blop CLI (@blopai/cli)
+        run: npm install --no-save @blopai/cli@^1
+
+      - name: Blop run context
+        id: blop
+        run: |
+          if [ -n "${{ github.event.inputs.run_id }}" ]; then
+            echo "run_id=${{ github.event.inputs.run_id }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_id=$(node -p "require('crypto').randomUUID()")" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Detect test suites
+        id: detect
+        run: |
+          HAS_BLOP=false
+          if [ -n "$(git ls-files '*.blop.ts' '*.blop.tsx' '*.blop.js' '*.blop.jsx' '*.agent.ts' 2>/dev/null | head -1)" ]; then
+            HAS_BLOP=true
+          fi
+          echo "has_blop=$HAS_BLOP" >> "$GITHUB_OUTPUT"
+          node <<'NODE' >> "$GITHUB_OUTPUT"
+          const fs = require('fs');
+          let pkg = {};
+          try { pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); } catch (e) {}
+          const scripts = pkg.scripts || {};
+          const deps = Object.assign({}, pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies);
+          const has = (f) => fs.existsSync(f);
+          const placeholder = (s) => !s || /no test specified/i.test(s) || /exit\s+1/.test(s);
+          const scriptFor = (needle) => Object.keys(scripts).find((n) => (scripts[n] || '').includes(needle));
+          let unitCmd = '';
+          if (deps.vitest || has('vitest.config.ts') || has('vitest.config.js') || has('vitest.config.mts')) {
+            const s = scriptFor('vitest') || (!placeholder(scripts.test) ? 'test' : '');
+            unitCmd = s ? ('npm run ' + s) : 'npx vitest run';
+          } else if (deps.jest || has('jest.config.ts') || has('jest.config.js') || has('jest.config.cjs')) {
+            const s = scriptFor('jest') || (!placeholder(scripts.test) ? 'test' : '');
+            unitCmd = s ? ('npm run ' + s) : 'npx jest';
+          }
+          let e2eCmd = '';
+          if (deps['@playwright/test'] || has('playwright.config.ts') || has('playwright.config.js')) {
+            const s = scriptFor('playwright') || (scripts['test:e2e'] ? 'test:e2e' : (scripts.e2e ? 'e2e' : ''));
+            e2eCmd = s ? ('npm run ' + s) : 'npx playwright test';
+          } else if (deps.cypress || has('cypress.config.ts') || has('cypress.config.js')) {
+            const s = scriptFor('cypress');
+            e2eCmd = s ? ('npm run ' + s) : 'npx cypress run';
+          }
+          console.log('has_unit=' + (unitCmd ? 'true' : 'false'));
+          console.log('unit_cmd=' + unitCmd);
+          console.log('has_e2e=' + (e2eCmd ? 'true' : 'false'));
+          console.log('e2e_cmd=' + e2eCmd);
+          NODE
+
+      - name: Install repo dependencies
+        if: ${{ steps.detect.outputs.has_unit == 'true' || steps.detect.outputs.has_e2e == 'true' }}
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+      - name: Install Blop browser
+        if: ${{ steps.detect.outputs.has_blop == 'true' }}
+        run: npx playwright install --with-deps chromium
+
+      - name: Install Playwright browsers (repo e2e)
+        if: ${{ steps.detect.outputs.has_e2e == 'true' && contains(steps.detect.outputs.e2e_cmd, 'playwright') }}
+        run: npx playwright install --with-deps
+
+      - name: Post qa.run.started.v1
+        env:
+          RUN_ID: ${{ steps.blop.outputs.run_id }}
+          PROJECT_ID: ${{ secrets.BLOP_PROJECT_ID }}
+          INGEST_URL: ${{ secrets.BLOP_INGEST_URL }}
+          INGEST_SECRET: ${{ secrets.BLOP_INGEST_SECRET }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          node <<'NODE'
+          const { randomUUID } = require('crypto');
+          const body = {
+            specversion: '1.0',
+            id: randomUUID(),
+            source: 'github.actions:' + process.env.GITHUB_RUN_ID,
+            type: 'qa.run.started.v1',
+            data: {
+              project_id: process.env.PROJECT_ID,
+              run_id: process.env.RUN_ID,
+              trigger: process.env.TRIGGER || 'manual',
+              github_run_id: process.env.GITHUB_RUN_ID,
+            },
+          };
+          fetch(process.env.INGEST_URL, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-QA-Ingest-Secret': process.env.INGEST_SECRET,
+            },
+            body: JSON.stringify(body),
+          }).then((r) => r.text().then((t) => { if (!r.ok) throw new Error(t || r.status); }))
+            .catch((e) => { console.error(e); process.exit(1); });
+          NODE
+
+      - name: Run Blop scenarios
+        id: blop_test
+        if: ${{ steps.detect.outputs.has_blop == 'true' }}
+        continue-on-error: true
+        env:
+          BASE_URL: ${{ secrets.BLOP_BASE_URL }}
+          BLOP_AGENT_PROVIDER: ${{ secrets.BLOP_AGENT_PROVIDER }}
+          BLOP_AGENT_MODEL: ${{ secrets.BLOP_AGENT_MODEL }}
+          BLOP_AGENT_API_KEY: ${{ secrets.BLOP_AGENT_API_KEY }}
+        run: npx blop test --base-url "$BASE_URL" --reporter json,line
+
+      - name: Run unit tests
+        id: unit_test
+        if: ${{ steps.detect.outputs.has_unit == 'true' }}
+        continue-on-error: true
+        env:
+          UNIT_CMD: ${{ steps.detect.outputs.unit_cmd }}
+          BASE_URL: ${{ secrets.BLOP_BASE_URL }}
+        run: $UNIT_CMD
+
+      - name: Run end-to-end tests
+        id: e2e_test
+        if: ${{ steps.detect.outputs.has_e2e == 'true' }}
+        continue-on-error: true
+        env:
+          E2E_CMD: ${{ steps.detect.outputs.e2e_cmd }}
+          BASE_URL: ${{ secrets.BLOP_BASE_URL }}
+        run: $E2E_CMD
+
+      - name: Aggregate suite results
+        id: agg
+        if: ${{ !cancelled() }}
+        run: |
+          ran=0
+          failed=0
+          for outcome in "${{ steps.blop_test.outcome }}" "${{ steps.unit_test.outcome }}" "${{ steps.e2e_test.outcome }}"; do
+            case "$outcome" in
+              success) ran=$((ran + 1)) ;;
+              failure) ran=$((ran + 1)); failed=$((failed + 1)) ;;
+            esac
+          done
+          if [ "$ran" -eq 0 ]; then
+            echo "No test suites ran. Add Vitest/Playwright tests or a *.blop.ts scenario so Blop has something to run." >&2
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+          elif [ "$failed" -gt 0 ]; then
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=passed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post qa.run.finished.v1
+        if: ${{ !cancelled() }}
+        env:
+          RUN_ID: ${{ steps.blop.outputs.run_id }}
+          PROJECT_ID: ${{ secrets.BLOP_PROJECT_ID }}
+          INGEST_URL: ${{ secrets.BLOP_INGEST_URL }}
+          INGEST_SECRET: ${{ secrets.BLOP_INGEST_SECRET }}
+          GITHUB_RUN_STATUS: ${{ steps.agg.outputs.status }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          node <<'NODE'
+          ;(async () => {
+          const { randomUUID } = require('crypto');
+          const status = process.env.GITHUB_RUN_STATUS === 'passed' ? 'passed' : 'failed';
+          const server = process.env.GITHUB_SERVER_URL || '';
+          const repo = process.env.GITHUB_REPOSITORY || '';
+          const runId = process.env.GITHUB_RUN_ID || '';
+          const ci_url = server && repo && runId ? server + '/' + repo + '/actions/runs/' + runId : undefined;
+
+          const body = {
+            specversion: '1.0',
+            id: randomUUID(),
+            source: 'github.actions:' + runId,
+            type: 'qa.run.finished.v1',
+            data: {
+              project_id: process.env.PROJECT_ID,
+              run_id: process.env.RUN_ID,
+              status,
+              ci: {
+                branch: process.env.GITHUB_REF_NAME || undefined,
+                commit_sha: process.env.GITHUB_SHA || undefined,
+                ci_url,
+              },
+            },
+          };
+          await fetch(process.env.INGEST_URL, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-QA-Ingest-Secret': process.env.INGEST_SECRET || '',
+            },
+            body: JSON.stringify(body),
+          });
+          })().catch(e => { console.error(e.message || e); process.exit(1); });
+          NODE
+
+      - name: Fail if any suite failed
+        if: ${{ steps.agg.outputs.status != 'passed' }}
+        run: exit 1
